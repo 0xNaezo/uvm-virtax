@@ -206,7 +206,7 @@ TRIM для пула (#2814), происхождение машины от point
 **virtax работает на бесплатном раннере `ubuntu-26.04`, включая 0.1.27.** Проверенные зелёные прогоны на 0.1.27:
 [ramify](https://github.com/JahanzaibMohsin9/ramify/actions/runs/52700147482),
 [pointsafe](https://github.com/Pranav1632/pointsafe/actions/runs/52687209743),
-[sandbar](https://github.com/amit-ksh/sandbar/actions/runs/52700068769). Свой репозиторий мы ещё не запускали.
+[sandbar](https://github.com/amit-ksh/sandbar/actions/runs/52700068769). Свой запустили 30 декабря, [зелёный с первого раза](https://github.com/0xNaezo/uvm-virtax/actions/runs/52777588651): установка 115 с, форк и сон работают.
 
 | | |
 |---|---|
@@ -227,7 +227,7 @@ TRIM для пула (#2814), происхождение машины от point
 - Цифры с раннера показывать только как сравнение A/B внутри одного прогона, с моделью процессора и ссылкой.
 
 <details>
-<summary>Рецепт workflow. Собран из чужих скриптов, целиком ещё не запускался</summary>
+<summary>Рецепт workflow. Проверенный вариант с форком и сном – `.github/workflows/ci.yml` в ветке `ci`</summary>
 
 ```yaml
 on: [push, workflow_dispatch]
