@@ -1,12 +1,33 @@
-# virtax itself on a free runner, which has KVM but no GPU: one worker, one
-# machine, and what UVM-Virtax hooks into: a point, a fork, a sleep and a wake.
-# Says nothing about video memory or speed.
+# Free runners have KVM but no GPU, so nothing here says anything about video
+# memory or speed. That is tested by hand: tests/gpu/run.sh, logs in results/.
 name: ci
 on: [push, workflow_dispatch]
 permissions: { contents: read }
 concurrency: { group: "${{ github.ref }}", cancel-in-progress: true }
 defaults: { run: { shell: bash } } # with pipefail
 jobs:
+  # The executor runs on its CPU backend here
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # The patch against the kernel of the runner
+  module:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: kernel/build.sh
+
+  # virtax itself: one worker, one machine, and what we hook into: a point, a
+  # fork, a sleep and a wake. None of our code yet.
   virtax:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
