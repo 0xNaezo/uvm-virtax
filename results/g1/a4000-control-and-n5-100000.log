@@ -1,0 +1,27 @@
+LOADED 91189031E12608702CCAB76
+asserts before: 2
+PASS control (0.4 s)
+after control: 2
+FAIL g1.c:588 on(s, w_check, A(0), MB2, 21) = 1, expected 0 = 0
+FAIL control (0.3 s)
+after negative control: 3
+  1020 MiB more allocated
+  write to the clone: CUDA error 700
+PASS n4_oom (103.5 s)
+after n4_oom: 3
+RMMOD_RC=0
+LOADED 91189031E12608702CCAB76
+END1
+  10000 repeats, 50 s
+  20000 repeats, 100 s
+  30000 repeats, 161 s
+  40000 repeats, 215 s
+  50000 repeats, 265 s
+  60000 repeats, 325 s
+  70000 repeats, 380 s
+  80000 repeats, 431 s
+  90000 repeats, 481 s
+  100000 repeats, 531 s
+  5.31 ms per repeat
+PASS n5_race (531.8 s)
+END2

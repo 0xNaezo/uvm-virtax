@@ -1,0 +1,32 @@
+PASS share (0.4 s)
+PASS write_dst (0.4 s)
+PASS write_src (0.4 s)
+PASS gemm (0.4 s)
+PASS busy (7.3 s)
+PASS chain (0.4 s)
+PASS kill (0.5 s)
+PASS cpu_source (0.3 s)
+PASS retry (0.4 s)
+PASS control (0.3 s)
+PASS n1_args (0.4 s)
+PASS n2_neighbour (0.6 s)
+PASS n3_ce (0.4 s)
+PASS layer_in (0.5 s)
+PASS layer_out (0.4 s)
+PASS layer_read (0.3 s)
+PASS wake (0.3 s)
+  57.96 ms per repeat
+PASS n5_race (18.2 s)
+  6713 blocks cloned in 24884 ms
+  32 blocks broken in 133 ms
+  neighbour: 4 rounds
+LEAK: 993 blocks still pinned
+FAIL n4_full (103.2 s)
+PASS dmesg
+  3054 MiB more allocated
+  write to the clone: CUDA error 700
+PASS n4_oom (79.0 s)
+FAIL g1.c:588 on(s, w_check, A(0), MB2, 21) = 1, expected 0 = 0
+FAIL control (0.4 s)
+PASS negative control: failed as expected
+G1 FAIL

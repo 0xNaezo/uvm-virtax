@@ -1,0 +1,4 @@
+6.14.0-37-generic
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  610.57.04  Release Build  (dvs-builder@U22-I3-AF05-32-1)  Wed Jul 29 02:45:17 UTC 2026
+NVIDIA RTX A4000, 610.57.04, 15352 MiB
+Model name:                              AMD EPYC 7452 32-Core Processor

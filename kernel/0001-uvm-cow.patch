@@ -1,0 +1,1073 @@
+diff --git a/kernel-open/nvidia-uvm/nvidia-uvm-sources.Kbuild b/kernel-open/nvidia-uvm/nvidia-uvm-sources.Kbuild
+index 7f5742b..beb6536 100644
+--- a/kernel-open/nvidia-uvm/nvidia-uvm-sources.Kbuild
++++ b/kernel-open/nvidia-uvm/nvidia-uvm-sources.Kbuild
+@@ -33,6 +33,7 @@ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_va_range.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_va_range_device_p2p.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_va_policy.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_va_block.c
++NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_cow.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_gpu_replayable_faults.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_gpu_non_replayable_faults.c
+ NVIDIA_UVM_SOURCES += nvidia-uvm/uvm_gpu_access_counters.c
+diff --git a/kernel-open/nvidia-uvm/uvm.c b/kernel-open/nvidia-uvm/uvm.c
+index 8c2a2e7..1124e2a 100644
+--- a/kernel-open/nvidia-uvm/uvm.c
++++ b/kernel-open/nvidia-uvm/uvm.c
+@@ -1040,6 +1040,8 @@ static long uvm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_ALLOC_DEVICE_P2P,               uvm_api_alloc_device_p2p);
+         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_CLEAR_ALL_ACCESS_COUNTERS,      uvm_api_clear_all_access_counters);
+         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_QUERY_RESIDENCY,                uvm_api_query_residency);
++        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_COW_CLONE,                      uvm_api_cow_clone);
++        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_COW_QUERY,                      uvm_api_cow_query);
+     }
+ 
+     // Try the test ioctls if none of the above matched
+diff --git a/kernel-open/nvidia-uvm/uvm_api.h b/kernel-open/nvidia-uvm/uvm_api.h
+index 8e0f4c1..40d6b87 100644
+--- a/kernel-open/nvidia-uvm/uvm_api.h
++++ b/kernel-open/nvidia-uvm/uvm_api.h
+@@ -27,6 +27,7 @@
+ #include "uvm_types.h"
+ #include "uvm_common.h"
+ #include "uvm_ioctl.h"
++#include "uvm_cow.h"
+ #include "uvm_linux.h"
+ #include "uvm_lock.h"
+ #include "uvm_thread_context.h"
+@@ -267,5 +268,7 @@ NV_STATUS uvm_api_populate_pageable(const UVM_POPULATE_PAGEABLE_PARAMS *params,
+ NV_STATUS uvm_api_alloc_device_p2p(UVM_ALLOC_DEVICE_P2P_PARAMS *params, struct file *filp);
+ NV_STATUS uvm_api_clear_all_access_counters(UVM_CLEAR_ALL_ACCESS_COUNTERS_PARAMS *params, struct file *filp);
+ NV_STATUS uvm_api_query_residency(UVM_QUERY_RESIDENCY_PARAMS *params, struct file *filp);
++NV_STATUS uvm_api_cow_clone(UVM_COW_CLONE_PARAMS *params, struct file *filp);
++NV_STATUS uvm_api_cow_query(UVM_COW_QUERY_PARAMS *params, struct file *filp);
+ 
+ #endif // __UVM_API_H__
+diff --git a/kernel-open/nvidia-uvm/uvm_cow.c b/kernel-open/nvidia-uvm/uvm_cow.c
+new file mode 100644
+index 0000000..1f2da98
+--- /dev/null
++++ b/kernel-open/nvidia-uvm/uvm_cow.c
+@@ -0,0 +1,331 @@
++/*******************************************************************************
++    Copy-on-write sharing of managed vidmem between VA spaces
++
++    Permission is hereby granted, free of charge, to any person obtaining a copy
++    of this software and associated documentation files (the "Software"), to
++    deal in the Software without restriction, including without limitation the
++    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
++    sell copies of the Software, and to permit persons to whom the Software is
++    furnished to do so, subject to the following conditions:
++
++        The above copyright notice and this permission notice shall be
++        included in all copies or substantial portions of the Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++
++*******************************************************************************/
++
++#include "uvm_api.h"
++#include "uvm_global.h"
++#include "uvm_gpu.h"
++#include "uvm_pmm_gpu.h"
++#include "uvm_tracker.h"
++#include "uvm_va_block.h"
++#include "uvm_va_range.h"
++#include "uvm_va_space.h"
++
++// Number of VA blocks cloned at once. The two VA spaces are locked one after
++// the other for each batch, never both.
++#define COW_BATCH_BLOCKS 512
++
++// Check that the GPU is registered, and that every 2M of the range are a single
++// managed VA block. All of that holds until the VA space lock is dropped.
++static NV_STATUS cow_check_range(uvm_va_space_t *va_space, uvm_gpu_t *gpu, NvU64 base, NvU64 length)
++{
++    uvm_va_range_managed_t *managed_range;
++    const NvU64 end = base + length;
++    NvU64 addr;
++
++    uvm_assert_rwsem_locked(&va_space->lock);
++
++    if (!uvm_processor_mask_test(&va_space->registered_gpus, gpu->id))
++        return NV_ERR_INVALID_DEVICE;
++
++    for (addr = base; addr < end; addr = managed_range->va_range.node.end + 1) {
++        if (!IS_ALIGNED(addr, UVM_VA_BLOCK_SIZE))
++            return NV_ERR_INVALID_ADDRESS;
++
++        managed_range = uvm_va_range_managed_find(va_space, addr);
++        if (!managed_range || uvm_va_range_is_managed_zombie(&managed_range->va_range))
++            return NV_ERR_INVALID_ADDRESS;
++    }
++
++    return NV_OK;
++}
++
++// Returns NULL if the block hasn't been created, that is, it was never touched
++static uvm_va_block_t *cow_find_block(uvm_va_space_t *va_space, NvU64 addr)
++{
++    uvm_va_range_managed_t *managed_range = uvm_va_range_managed_find(va_space, addr);
++
++    return uvm_va_range_block(managed_range, uvm_va_range_block_index(managed_range, addr));
++}
++
++static NV_STATUS cow_check_empty(uvm_va_space_t *va_space, NvU64 base, NvU64 length)
++{
++    NvU64 offset;
++
++    for (offset = 0; offset < length; offset += UVM_VA_BLOCK_SIZE) {
++        uvm_va_block_t *va_block = cow_find_block(va_space, base + offset);
++        bool empty;
++
++        if (!va_block)
++            continue;
++
++        uvm_mutex_lock(&va_block->lock);
++        empty = uvm_processor_mask_empty(&va_block->resident);
++        uvm_mutex_unlock(&va_block->lock);
++
++        if (!empty)
++            return NV_ERR_INVALID_STATE;
++    }
++
++    return NV_OK;
++}
++
++static NV_STATUS cow_clone_batch(uvm_va_space_t *src_va_space,
++                                 NvU64 src_base,
++                                 uvm_va_space_t *dst_va_space,
++                                 NvU64 dst_base,
++                                 NvU64 length,
++                                 uvm_gpu_t *gpu,
++                                 uvm_va_block_context_t *va_block_context,
++                                 uvm_gpu_chunk_t **chunks,
++                                 NvU64 *shared_bytes)
++{
++    const size_t num_blocks = length / UVM_VA_BLOCK_SIZE;
++    uvm_tracker_t tracker = UVM_TRACKER_INIT();
++    NV_STATUS tracker_status;
++    NV_STATUS status;
++    size_t i;
++
++    memset(chunks, 0, num_blocks * sizeof(*chunks));
++
++    uvm_va_space_down_read(src_va_space);
++
++    status = cow_check_range(src_va_space, gpu, src_base, length);
++    for (i = 0; i < num_blocks && status == NV_OK; i++) {
++        uvm_va_block_t *va_block = cow_find_block(src_va_space, src_base + i * UVM_VA_BLOCK_SIZE);
++
++        if (va_block)
++            status = uvm_va_block_cow_share(va_block, va_block_context, gpu, &chunks[i], &tracker);
++    }
++
++    uvm_va_space_up_read(src_va_space);
++
++    // Once this completes, the chunks have all writes made through the revoked
++    // mappings, and there can't be any more of them.
++    tracker_status = uvm_tracker_wait(&tracker);
++    if (status == NV_OK)
++        status = tracker_status;
++
++    if (status == NV_OK) {
++        uvm_va_space_down_read(dst_va_space);
++
++        status = cow_check_range(dst_va_space, gpu, dst_base, length);
++        for (i = 0; i < num_blocks && status == NV_OK; i++) {
++            const NvU64 addr = dst_base + i * UVM_VA_BLOCK_SIZE;
++            uvm_va_range_managed_t *managed_range;
++            uvm_va_block_t *va_block;
++
++            if (!chunks[i])
++                continue;
++
++            managed_range = uvm_va_range_managed_find(dst_va_space, addr);
++            status = uvm_va_range_block_create(managed_range, uvm_va_range_block_index(managed_range, addr), &va_block);
++            if (status == NV_OK)
++                status = uvm_va_block_cow_install(va_block, va_block_context, gpu, &chunks[i], &tracker);
++            if (status == NV_OK)
++                *shared_bytes += UVM_VA_BLOCK_SIZE;
++        }
++
++        uvm_va_space_up_read(dst_va_space);
++    }
++
++    tracker_status = uvm_tracker_wait_deinit(&tracker);
++    if (status == NV_OK)
++        status = tracker_status;
++
++    // Drop the references which no block has taken over because of an error
++    for (i = 0; i < num_blocks; i++)
++        uvm_pmm_gpu_free(&gpu->pmm, chunks[i], NULL);
++
++    return status;
++}
++
++NV_STATUS uvm_api_cow_clone(UVM_COW_CLONE_PARAMS *params, struct file *filp)
++{
++    uvm_va_space_t *dst_va_space = uvm_va_space_get(filp);
++    uvm_va_space_t *src_va_space;
++    uvm_va_block_context_t *va_block_context = NULL;
++    uvm_gpu_chunk_t **chunks = NULL;
++    uvm_gpu_t *gpu = NULL;
++    struct file *src_filp;
++    NvU64 offset, size;
++    NV_STATUS status;
++
++    params->sharedBytes = 0;
++
++    if (uvm_api_range_invalid_aligned(params->srcBase, params->length, UVM_VA_BLOCK_SIZE) ||
++        uvm_api_range_invalid_aligned(params->dstBase, params->length, UVM_VA_BLOCK_SIZE))
++        return NV_ERR_INVALID_ADDRESS;
++
++    // Holding the file keeps the source VA space alive, but not its VA ranges
++    src_filp = fget(params->srcUvmFd);
++    if (!uvm_file_is_nvidia_uvm_va_space(src_filp)) {
++        status = NV_ERR_INVALID_ARGUMENT;
++        goto out;
++    }
++
++    src_va_space = uvm_va_space_get(src_filp);
++
++    if (src_va_space == dst_va_space &&
++        params->srcBase < params->dstBase + params->length &&
++        params->dstBase < params->srcBase + params->length) {
++        status = NV_ERR_INVALID_ADDRESS;
++        goto out;
++    }
++
++    // The chunks belong to the GPU, so it has to stay around between the VA
++    // space locks.
++    gpu = uvm_va_space_retain_gpu_by_uuid(dst_va_space, &params->gpuUuid);
++    if (!gpu) {
++        status = NV_ERR_INVALID_DEVICE;
++        goto out;
++    }
++
++    // All of these have other ways to reach vidmem than the mappings and copies
++    // handled by the VA block code.
++    if (g_uvm_global.conf_computing_enabled ||
++        gpu->parent->smc.enabled ||
++        gpu->parent->is_integrated_gpu ||
++        uvm_parent_gpu_is_coherent(gpu->parent) ||
++        uvm_parent_gpu_is_virt_mode_sriov(gpu->parent)) {
++        status = NV_ERR_NOT_SUPPORTED;
++        goto out;
++    }
++
++    if (!uvm_gpu_can_address(gpu, params->dstBase, params->length)) {
++        status = NV_ERR_OUT_OF_RANGE;
++        goto out;
++    }
++
++    va_block_context = uvm_va_block_context_alloc(NULL);
++    chunks = uvm_kvmalloc(COW_BATCH_BLOCKS * sizeof(*chunks));
++    if (!va_block_context || !chunks) {
++        status = NV_ERR_NO_MEMORY;
++        goto out;
++    }
++
++    // Reject wrong arguments before anything is modified. The state is checked
++    // again under the lock by each batch.
++    uvm_va_space_down_read(src_va_space);
++    status = cow_check_range(src_va_space, gpu, params->srcBase, params->length);
++    uvm_va_space_up_read(src_va_space);
++    if (status != NV_OK)
++        goto out;
++
++    uvm_va_space_down_read(dst_va_space);
++    status = cow_check_range(dst_va_space, gpu, params->dstBase, params->length);
++    if (status == NV_OK)
++        status = cow_check_empty(dst_va_space, params->dstBase, params->length);
++    uvm_va_space_up_read(dst_va_space);
++
++    for (offset = 0; offset < params->length && status == NV_OK; offset += size) {
++        size = min(params->length - offset, (NvU64)COW_BATCH_BLOCKS * UVM_VA_BLOCK_SIZE);
++        status = cow_clone_batch(src_va_space,
++                                 params->srcBase + offset,
++                                 dst_va_space,
++                                 params->dstBase + offset,
++                                 size,
++                                 gpu,
++                                 va_block_context,
++                                 chunks,
++                                 &params->sharedBytes);
++    }
++
++out:
++    uvm_kvfree(chunks);
++    uvm_va_block_context_free(va_block_context);
++    if (gpu)
++        uvm_gpu_release(gpu);
++    if (src_filp)
++        fput(src_filp);
++
++    return status;
++}
++
++NV_STATUS uvm_api_cow_query(UVM_COW_QUERY_PARAMS *params, struct file *filp)
++{
++    uvm_va_space_t *va_space = uvm_va_space_get(filp);
++    const size_t num_blocks = params->length / UVM_VA_BLOCK_SIZE;
++    unsigned long *bitmap = NULL;
++    uvm_gpu_t *gpu;
++    NV_STATUS status;
++    size_t i;
++
++    params->sharedBytes = 0;
++    params->privateBytes = 0;
++    params->pinnedBytes = 0;
++    params->breakCount = uvm_va_block_cow_break_count();
++
++    if (uvm_api_range_invalid_aligned(params->base, params->length, UVM_VA_BLOCK_SIZE))
++        return NV_ERR_INVALID_ADDRESS;
++
++    uvm_va_space_down_read(va_space);
++
++    gpu = uvm_va_space_get_gpu_by_uuid(va_space, &params->gpuUuid);
++    status = gpu ? cow_check_range(va_space, gpu, params->base, params->length) : NV_ERR_INVALID_DEVICE;
++    if (status != NV_OK)
++        goto out;
++
++    if (params->bitmap) {
++        bitmap = uvm_kvmalloc_zero(BITS_TO_LONGS(num_blocks) * sizeof(*bitmap));
++        if (!bitmap) {
++            status = NV_ERR_NO_MEMORY;
++            goto out;
++        }
++    }
++
++    for (i = 0; i < num_blocks; i++) {
++        uvm_va_block_t *va_block = cow_find_block(va_space, params->base + i * UVM_VA_BLOCK_SIZE);
++
++        if (!va_block)
++            continue;
++
++        uvm_mutex_lock(&va_block->lock);
++
++        // Pages can leave the shared chunk without breaking it, for example on
++        // a CPU write. The block has changed in that case too.
++        if (uvm_va_block_is_cow(va_block, gpu->id) &&
++            uvm_page_mask_full(uvm_va_block_resident_mask_get(va_block, gpu->id, NUMA_NO_NODE))) {
++            params->sharedBytes += UVM_VA_BLOCK_SIZE;
++            if (bitmap)
++                __set_bit(i, bitmap);
++        }
++        else if (!uvm_processor_mask_empty(&va_block->resident)) {
++            params->privateBytes += UVM_VA_BLOCK_SIZE;
++        }
++
++        uvm_mutex_unlock(&va_block->lock);
++    }
++
++    params->pinnedBytes = uvm_pmm_gpu_cow_pinned_bytes(&gpu->pmm);
++
++out:
++    uvm_va_space_up_read(va_space);
++
++    // Can fault on managed memory, which needs the VA space lock
++    if (bitmap && copy_to_user((void __user *)(uintptr_t)params->bitmap, bitmap, DIV_ROUND_UP(num_blocks, 8)))
++        status = NV_ERR_INVALID_ADDRESS;
++
++    uvm_kvfree(bitmap);
++
++    return status;
++}
+diff --git a/kernel-open/nvidia-uvm/uvm_pmm_gpu.c b/kernel-open/nvidia-uvm/uvm_pmm_gpu.c
+index 9fd3e62..0d62410 100644
+--- a/kernel-open/nvidia-uvm/uvm_pmm_gpu.c
++++ b/kernel-open/nvidia-uvm/uvm_pmm_gpu.c
+@@ -707,9 +707,90 @@ void uvm_pmm_gpu_free(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_tracker_t
+         uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
+     }
+ 
++    // The last reference frees the chunk, after waiting for the trackers of all
++    // the others.
++    if (chunk->cow_refs) {
++        bool still_shared;
++
++        uvm_spin_lock(&pmm->list_lock);
++        still_shared = --chunk->cow_refs > 0;
++        uvm_spin_unlock(&pmm->list_lock);
++
++        if (still_shared)
++            return;
++    }
++
+     free_chunk(pmm, chunk);
+ }
+ 
++NV_STATUS uvm_pmm_gpu_cow_get(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
++{
++    NV_STATUS status = NV_OK;
++
++    UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == UVM_CHUNK_SIZE_MAX);
++
++    uvm_spin_lock(&pmm->list_lock);
++
++    if (chunk->cow_refs) {
++        ++chunk->cow_refs;
++        uvm_spin_unlock(&pmm->list_lock);
++        return NV_OK;
++    }
++
++    UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
++    UVM_ASSERT(chunk->va_block);
++    uvm_assert_mutex_locked(&chunk->va_block->lock);
++
++    if (chunk_is_in_eviction(pmm, chunk)) {
++        uvm_spin_unlock(&pmm->list_lock);
++        return NV_ERR_BUSY_RETRY;
++    }
++
++    // Take the chunk off the eviction lists while the lock is dropped
++    chunk_pin(pmm, chunk);
++    chunk_update_lists_locked(pmm, chunk);
++
++    uvm_spin_unlock(&pmm->list_lock);
++
++    // Same as in pick_and_evict_root_chunk(): PMA must not pick the memory for
++    // eviction either. Without PMA eviction it has been allocated pinned.
++    if (gpu_supports_pma_eviction(uvm_pmm_to_gpu(pmm)))
++        status = nvUvmInterfacePmaPinPages(pmm->pma, &chunk->address, 1, UVM_CHUNK_SIZE_MAX, 0);
++
++    uvm_spin_lock(&pmm->list_lock);
++
++    chunk_unpin(pmm, chunk, UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
++    if (status == NV_OK) {
++        chunk->type = UVM_PMM_GPU_MEMORY_TYPE_KERNEL;
++        chunk->va_block = NULL;
++        chunk->is_zero = false;
++
++        // The caller's reference and the one of the VA block
++        chunk->cow_refs = 2;
++    }
++    else {
++        chunk_update_lists_locked(pmm, chunk);
++    }
++
++    uvm_spin_unlock(&pmm->list_lock);
++
++    return status == NV_ERR_IN_USE ? NV_ERR_BUSY_RETRY : status;
++}
++
++NvU64 uvm_pmm_gpu_cow_pinned_bytes(uvm_pmm_gpu_t *pmm)
++{
++    NvU64 bytes = 0;
++    size_t i;
++
++    // Chunks can be shared and freed concurrently, the result is a snapshot
++    for (i = 0; i < pmm->root_chunks.count; i++) {
++        if (READ_ONCE(pmm->root_chunks.array[i].chunk.cow_refs))
++            bytes += UVM_CHUNK_SIZE_MAX;
++    }
++
++    return bytes;
++}
++
+ static NvU32 num_subchunks(uvm_gpu_chunk_t *parent)
+ {
+     uvm_chunk_size_t parent_size, child_size;
+@@ -1420,11 +1501,12 @@ static void root_chunk_update_eviction_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t
+     uvm_spin_lock(&pmm->list_lock);
+ 
+     UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == UVM_CHUNK_SIZE_MAX);
+-    UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
++    UVM_ASSERT(uvm_gpu_chunk_is_user(chunk) || chunk->cow_refs);
+     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED ||
+                chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
+ 
+-    if (!chunk_is_root_chunk_pinned(pmm, chunk) && !chunk_is_in_eviction(pmm, chunk)) {
++    // Chunks shared copy-on-write are never evicted and stay off the lists
++    if (!chunk->cow_refs && !chunk_is_root_chunk_pinned(pmm, chunk) && !chunk_is_in_eviction(pmm, chunk)) {
+         // An unpinned chunk not selected for eviction should be on one of the
+         // eviction lists.
+         UVM_ASSERT(!list_empty(&chunk->list));
+diff --git a/kernel-open/nvidia-uvm/uvm_pmm_gpu.h b/kernel-open/nvidia-uvm/uvm_pmm_gpu.h
+index e560113..cc432e8 100644
+--- a/kernel-open/nvidia-uvm/uvm_pmm_gpu.h
++++ b/kernel-open/nvidia-uvm/uvm_pmm_gpu.h
+@@ -292,6 +292,14 @@ struct uvm_gpu_chunk_struct
+     // This field is always NULL in kernel chunks.
+     uvm_va_block_t *va_block;
+ 
++    // Number of references to a chunk shared copy-on-write, 0 for all other
++    // chunks. See uvm_pmm_gpu_cow_get().
++    //
++    // Protected by PMM's list_lock. The holder of a reference can check for
++    // non-zero without the lock, as can the owner of a chunk which isn't shared
++    // (with the lock of its VA block).
++    NvU32 cow_refs;
++
+     // If this is subchunk it points to the parent - in other words
+     // chunk of bigger size which contains this chunk.
+     uvm_gpu_chunk_t *parent;
+@@ -574,6 +582,24 @@ void uvm_pmm_gpu_mark_root_chunk_unused(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chu
+ // Mark an allocated chunk as discarded
+ void uvm_pmm_gpu_mark_root_chunk_discarded(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk);
+ 
++// Take a reference to the allocated 2M chunk of a VA block in order to share it
++// copy-on-write with another VA block. The reference is dropped with
++// uvm_pmm_gpu_free().
++//
++// The first reference turns the user chunk into a kernel one, which is pinned
++// and has no reverse map since several VA blocks point to it. The VA block
++// holds a reference of its own from then on. The caller must have removed all
++// write permissions to the chunk.
++//
++// Returns NV_ERR_BUSY_RETRY if the chunk is being evicted. The eviction needs
++// the VA block lock to make progress.
++//
++// Locking: the lock of the VA block must be held.
++NV_STATUS uvm_pmm_gpu_cow_get(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk);
++
++// Total size of all chunks shared copy-on-write
++NvU64 uvm_pmm_gpu_cow_pinned_bytes(uvm_pmm_gpu_t *pmm);
++
+ static bool uvm_gpu_chunk_same_root(uvm_gpu_chunk_t *chunk1, uvm_gpu_chunk_t *chunk2)
+ {
+     return UVM_ALIGN_DOWN(chunk1->address, UVM_CHUNK_SIZE_MAX) == UVM_ALIGN_DOWN(chunk2->address, UVM_CHUNK_SIZE_MAX);
+diff --git a/kernel-open/nvidia-uvm/uvm_va_block.c b/kernel-open/nvidia-uvm/uvm_va_block.c
+index 47e18ac..464d956 100644
+--- a/kernel-open/nvidia-uvm/uvm_va_block.c
++++ b/kernel-open/nvidia-uvm/uvm_va_block.c
+@@ -89,6 +89,18 @@ MODULE_PARM_DESC(uvm_exp_gpu_cache_sysmem,
+                  "Force caching for mappings to system memory. "
+                  "This is an experimental parameter that may cause correctness issues if used.");
+ 
++#if UVM_IS_DEBUG()
++static int uvm_cow_test_map_rw __read_mostly = 0;
++module_param(uvm_cow_test_map_rw, int, S_IRUGO|S_IWUSR);
++MODULE_PARM_DESC(uvm_cow_test_map_rw,
++                 "Let shared copy-on-write chunks be mapped writable. "
++                 "This corrupts the data of other processes, it is the negative control of the CoW tests.");
++#else
++#define uvm_cow_test_map_rw 0
++#endif
++
++static atomic64_t g_uvm_cow_break_count = ATOMIC64_INIT(0);
++
+ static void block_add_eviction_mappings_entry(void *args);
+ static void block_unmap_cpu(uvm_va_block_t *block,
+                             uvm_va_block_context_t *block_context,
+@@ -1157,7 +1169,7 @@ static size_t block_gpu_chunk_index(uvm_va_block_t *block,
+         UVM_ASSERT(gpu_state->chunks);
+         chunk = gpu_state->chunks[index];
+         if (chunk) {
+-            UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
++            UVM_ASSERT(uvm_gpu_chunk_is_user(chunk) || chunk->cow_refs);
+             UVM_ASSERT(uvm_id_equal(uvm_gpu_id_from_index(chunk->gpu_index), gpu->id));
+             UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == size);
+             UVM_ASSERT(chunk->state != UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED);
+@@ -2980,6 +2992,88 @@ static const uvm_processor_mask_t *block_get_can_copy_from_mask(uvm_va_block_t *
+     return &va_space->can_copy_from[uvm_id_value(from)];
+ }
+ 
++// Give the VA block its own copy of the chunk it shares copy-on-write. All
++// mappings to the shared chunk are removed, the caller or later faults have to
++// create the new ones.
++//
++// The whole chunk is copied, including pages which aren't resident on the GPU
++// any more. That is harmless since their content is the block's own old data.
++//
++// If allocation-retry was required, NV_ERR_MORE_PROCESSING_REQUIRED is returned
++// since the block's lock was unlocked and relocked.
++static NV_STATUS block_cow_break(uvm_va_block_t *block,
++                                 uvm_va_block_retry_t *retry,
++                                 uvm_va_block_context_t *block_context,
++                                 uvm_gpu_id_t id)
++{
++    uvm_gpu_t *gpu = uvm_gpu_get(id);
++    uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, id);
++    uvm_gpu_chunk_t *old_chunk = gpu_state->chunks[0];
++    uvm_gpu_chunk_t *new_chunk;
++    uvm_push_t push;
++    NV_STATUS status;
++
++    UVM_ASSERT(retry);
++    UVM_ASSERT(uvm_va_block_is_cow(block, id));
++
++    status = block_alloc_gpu_chunk(block, retry, gpu, UVM_CHUNK_SIZE_MAX, &new_chunk);
++    if (status != NV_OK)
++        return status;
++
++    status = uvm_va_block_unmap_mask(block,
++                                     block_context,
++                                     &block->mapped,
++                                     uvm_va_block_region_from_block(block),
++                                     &gpu_state->resident);
++    if (status != NV_OK)
++        goto error;
++
++    // The retry tracker has the pending work on the new chunk
++    status = uvm_tracker_add_tracker_safe(&block->tracker, &retry->tracker);
++    if (status != NV_OK)
++        goto error;
++
++    status = uvm_push_begin_acquire(gpu->channel_manager,
++                                    UVM_CHANNEL_TYPE_GPU_INTERNAL,
++                                    &block->tracker,
++                                    &push,
++                                    "CoW break of va block [0x%llx, 0x%llx), chunk 0x%llx to 0x%llx",
++                                    block->start,
++                                    block->end + 1,
++                                    old_chunk->address,
++                                    new_chunk->address);
++    if (status != NV_OK)
++        goto error;
++
++    gpu->parent->ce_hal->memcopy(&push,
++                                 uvm_gpu_address_copy(gpu, uvm_gpu_phys_address(UVM_APERTURE_VID, new_chunk->address)),
++                                 uvm_gpu_address_copy(gpu, uvm_gpu_phys_address(UVM_APERTURE_VID, old_chunk->address)),
++                                 UVM_CHUNK_SIZE_MAX);
++
++    // The default sysmembar makes the copy visible before any later PTE write
++    uvm_push_end(&push);
++
++    // Can only fail on a global fatal error, the chunks are swapped regardless
++    status = uvm_tracker_add_push_safe(&block->tracker, &push);
++
++    new_chunk->va_block = block;
++    new_chunk->va_block_page_index = 0;
++    new_chunk->is_zero = false;
++    gpu_state->chunks[0] = new_chunk;
++    uvm_pmm_gpu_unpin_allocated(&gpu->pmm, new_chunk, block);
++
++    uvm_pmm_gpu_free(&gpu->pmm, old_chunk, &block->tracker);
++
++    atomic64_inc(&g_uvm_cow_break_count);
++
++    return status;
++
++error:
++    // Reused if the operation is retried, freed at its end otherwise
++    block_retry_add_free_chunk(retry, new_chunk);
++    return status;
++}
++
+ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
+                                       uvm_va_block_retry_t *retry,
+                                       uvm_va_block_context_t *block_context,
+@@ -3011,6 +3105,14 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
+         uvm_page_mask_t *id_resident_mask;
+         uvm_processor_id_t id;
+ 
++        // The new pages would be copied or zeroed into a chunk other VA blocks
++        // are using.
++        if (uvm_va_block_is_cow(block, dest_id) && !uvm_page_mask_region_empty(populate_page_mask, region)) {
++            status = block_cow_break(block, retry, block_context, dest_id);
++            if (status != NV_OK)
++                return status;
++        }
++
+         tmp_processor_mask = uvm_processor_mask_cache_alloc();
+         if (!tmp_processor_mask)
+             return NV_ERR_NO_MEMORY;
+@@ -5303,7 +5405,7 @@ static bool block_check_gpu_chunks(uvm_va_block_t *block, uvm_gpu_id_t id)
+                 return false;
+             }
+ 
+-            UVM_ASSERT(chunk->va_block == block);
++            UVM_ASSERT(chunk->va_block == (chunk->cow_refs ? NULL : block));
+         }
+ 
+         page_index += chunk_size / PAGE_SIZE;
+@@ -5754,6 +5856,17 @@ static bool block_check_mappings(uvm_va_block_t *block, uvm_va_block_context_t *
+ 
+             // Check big and/or 2M PTE state
+             block_check_mappings_ptes(block, block_context, gpu);
++
++            // Chunks shared copy-on-write must not be writable by any GPU
++            if (uvm_va_block_is_cow(block, id)) {
++                uvm_gpu_id_t mapped_id;
++
++                for_each_gpu_id_in_mask(mapped_id, &block->mapped) {
++                    UVM_ASSERT(!uvm_page_mask_intersects(
++                                   &uvm_va_block_gpu_state_get(block, mapped_id)->pte_bits[UVM_PTE_BITS_GPU_WRITE],
++                                   uvm_va_block_resident_mask_get(block, id, NUMA_NO_NODE)));
++                }
++            }
+         }
+     }
+ 
+@@ -8445,6 +8558,30 @@ NV_STATUS uvm_va_block_map(uvm_va_block_t *va_block,
+                     break;
+             }
+         }
++        else if (new_prot > UVM_PROT_READ_ONLY && uvm_va_block_is_cow(va_block, resident_id) && !uvm_cow_test_map_rw) {
++            uvm_page_mask_t *cow_page_mask = &va_block_context->mapping.migratable_mask;
++
++            // Never create a writable mapping to a chunk which is shared
++            // copy-on-write. Writes have to fault for the sharing to be broken
++            // in uvm_va_block_service_locked().
++            //
++            // Pages of the block which are resident elsewhere are not shared
++            // and get new_prot as usual, otherwise writes to them would fault
++            // forever.
++            uvm_page_mask_and(cow_page_mask,
++                              running_page_mask,
++                              uvm_va_block_resident_mask_get(va_block, resident_id, NUMA_NO_NODE));
++            uvm_page_mask_andnot(running_page_mask, running_page_mask, cow_page_mask);
++            uvm_page_mask_andnot(cow_page_mask, cow_page_mask, uvm_va_block_map_mask_get(va_block, id));
++            status = block_map_gpu_to(va_block,
++                                      va_block_context,
++                                      gpu,
++                                      resident_id,
++                                      NUMA_NO_NODE,
++                                      cow_page_mask,
++                                      UVM_PROT_READ_ONLY,
++                                      out_tracker);
++        }
+         else {
+             status = block_map_gpu_to(va_block,
+                                       va_block_context,
+@@ -10496,6 +10633,26 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
+     block_split_page_mask(&existing_gpu_state->evicted, existing_pages, &new_gpu_state->evicted, new_pages);
+ }
+ 
++static NV_STATUS block_cow_break_all(uvm_va_block_t *va_block, uvm_va_block_retry_t *retry)
++{
++    uvm_gpu_id_t id;
++    NV_STATUS status;
++
++    for_each_gpu_id(id) {
++        if (!uvm_va_block_is_cow(va_block, id))
++            continue;
++
++        status = block_cow_break(va_block,
++                                 retry,
++                                 uvm_va_space_block_context(uvm_va_block_get_va_space(va_block), NULL),
++                                 id);
++        if (status != NV_OK)
++            return status;
++    }
++
++    return NV_OK;
++}
++
+ NV_STATUS uvm_va_block_split(uvm_va_block_t *existing_va_block,
+                              NvU64 new_end,
+                              uvm_va_block_t **new_va_block,
+@@ -10503,6 +10660,7 @@ NV_STATUS uvm_va_block_split(uvm_va_block_t *existing_va_block,
+ {
+     uvm_va_space_t *va_space;
+     uvm_va_block_t *new_block = NULL;
++    uvm_va_block_retry_t retry;
+     NV_STATUS status;
+ 
+     va_space = new_managed_range->va_range.va_space;
+@@ -10528,7 +10686,10 @@ NV_STATUS uvm_va_block_split(uvm_va_block_t *existing_va_block,
+     // that it should use the newly-split block instead.
+     uvm_mutex_lock(&existing_va_block->lock);
+ 
+-    status = uvm_va_block_split_locked(existing_va_block, new_end, new_block);
++    // A chunk which is shared copy-on-write can't be split
++    status = UVM_VA_BLOCK_RETRY_LOCKED(existing_va_block, &retry, block_cow_break_all(existing_va_block, &retry));
++    if (status == NV_OK)
++        status = uvm_va_block_split_locked(existing_va_block, new_end, new_block);
+ 
+     uvm_mutex_unlock(&existing_va_block->lock);
+ 
+@@ -11965,6 +12126,57 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
+     return NV_OK;
+ }
+ 
++// Break copy-on-write sharing of the chunks which are about to be written by the
++// faults being serviced.
++static NV_STATUS block_service_cow_break(uvm_va_block_t *va_block,
++                                         uvm_va_block_retry_t *block_retry,
++                                         uvm_service_block_context_t *service_context)
++{
++    uvm_va_block_context_t *block_context = service_context->block_context;
++    uvm_va_block_region_t region = service_context->region;
++    uvm_page_index_t page_index;
++    uvm_processor_id_t id;
++    NV_STATUS status;
++
++    for_each_id_in_mask(id, &service_context->resident_processors) {
++        const uvm_page_mask_t *new_residency_mask = &service_context->per_processor_masks[uvm_id_value(id)].new_residency;
++
++        if (!uvm_va_block_is_cow(va_block, id))
++            continue;
++
++        for_each_va_block_page_in_region_mask(page_index, new_residency_mask, region) {
++            if (service_context->access_type[page_index] > UVM_FAULT_ACCESS_TYPE_READ)
++                break;
++        }
++
++        if (page_index == region.outer)
++            continue;
++
++        status = block_cow_break(va_block, block_retry, block_context, id);
++        if (status != NV_OK)
++            return status;
++
++        // Map the whole block at once instead of taking faults on all pages
++        // which have just been unmapped. A write has been permitted, so the VMA
++        // allows it for all pages of the block. Nothing else maps these pages.
++        uvm_page_mask_andnot(&block_context->caller_page_mask,
++                             uvm_va_block_resident_mask_get(va_block, id, NUMA_NO_NODE),
++                             &va_block->read_duplicated_pages);
++        status = uvm_va_block_map(va_block,
++                                  block_context,
++                                  id,
++                                  uvm_va_block_region_from_block(va_block),
++                                  &block_context->caller_page_mask,
++                                  UVM_PROT_READ_WRITE_ATOMIC,
++                                  UvmEventMapRemoteCauseInvalid,
++                                  &va_block->tracker);
++        if (status != NV_OK)
++            return status;
++    }
++
++    return NV_OK;
++}
++
+ NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
+                                       uvm_va_block_t *va_block,
+                                       uvm_va_block_retry_t *block_retry,
+@@ -11995,6 +12207,10 @@ NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
+                                    uvm_va_policy_get_region(va_block, service_context->region),
+                                    service_context);
+ 
++    status = block_service_cow_break(va_block, block_retry, service_context);
++    if (status != NV_OK)
++        return status;
++
+     for_each_id_in_mask(new_residency, &service_context->resident_processors) {
+         if (uvm_va_block_is_hmm(va_block)) {
+             status = uvm_hmm_va_block_service_locked(gpu,
+@@ -12086,6 +12302,14 @@ static NV_STATUS va_block_discard_locked(uvm_va_block_t *va_block,
+     // UvmDiscard is not supported for HMM VA blocks.
+     UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
+ 
++    // The discarded pages would be zeroed in place on their next use. The data
++    // may as well be kept, so ignore the hint for blocks which are shared
++    // copy-on-write.
++    for_each_gpu_id(id) {
++        if (uvm_va_block_is_cow(va_block, id))
++            return NV_OK;
++    }
++
+     region = uvm_va_block_region_from_block(va_block);
+ 
+     // Get the set of pages which are changing discard type.
+@@ -12600,6 +12824,11 @@ NV_STATUS uvm_va_block_write_from_cpu(uvm_va_block_t *va_block,
+     if (UVM_ID_IS_INVALID(proc))
+         proc = UVM_ID_CPU;
+ 
++    // This writes to the chunk directly and has no block_retry for breaking the
++    // copy-on-write sharing.
++    if (uvm_va_block_is_cow(va_block, proc))
++        return NV_ERR_NOT_SUPPORTED;
++
+     // Use make_resident() in all cases to break read-duplication, but
+     // block_retry can be NULL as if the page is not resident yet we will make
+     // it resident on the CPU.
+@@ -13039,6 +13268,146 @@ out:
+     return status;
+ }
+ 
++static NV_STATUS block_cow_prepare_locked(uvm_va_block_t *va_block,
++                                          uvm_va_block_retry_t *va_block_retry,
++                                          uvm_va_block_context_t *va_block_context,
++                                          uvm_gpu_t *gpu)
++{
++    uvm_va_block_region_t region = uvm_va_block_region_from_block(va_block);
++    NV_STATUS status;
++
++    uvm_processor_mask_zero(&va_block_context->make_resident.all_involved_processors);
++
++    status = uvm_va_block_make_resident(va_block,
++                                        va_block_retry,
++                                        va_block_context,
++                                        gpu->id,
++                                        region,
++                                        NULL,
++                                        NULL,
++                                        UVM_MAKE_RESIDENT_CAUSE_API_MIGRATE);
++    if (status != NV_OK)
++        return status;
++
++    return uvm_va_block_revoke_prot_mask(va_block,
++                                         va_block_context,
++                                         &va_block->mapped,
++                                         region,
++                                         NULL,
++                                         UVM_PROT_READ_WRITE);
++}
++
++NV_STATUS uvm_va_block_cow_share(uvm_va_block_t *va_block,
++                                 uvm_va_block_context_t *va_block_context,
++                                 uvm_gpu_t *gpu,
++                                 uvm_gpu_chunk_t **out_chunk,
++                                 uvm_tracker_t *out_tracker)
++{
++    uvm_va_block_retry_t retry;
++    NV_STATUS status;
++
++    UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
++    UVM_ASSERT(uvm_va_block_size(va_block) == UVM_VA_BLOCK_SIZE);
++    uvm_assert_rwsem_locked_read(&uvm_va_block_get_va_space(va_block)->lock);
++
++    do {
++        uvm_mutex_lock(&va_block->lock);
++
++        if (uvm_processor_mask_empty(&va_block->resident)) {
++            uvm_mutex_unlock(&va_block->lock);
++            return NV_OK;
++        }
++
++        // A new chunk is pinned until the end of the retry loop, so it can only
++        // be shared after it. The block lock is held throughout.
++        status = UVM_VA_BLOCK_RETRY_LOCKED(va_block,
++                                           &retry,
++                                           block_cow_prepare_locked(va_block, &retry, va_block_context, gpu));
++        if (status == NV_OK) {
++            uvm_gpu_chunk_t *chunk = uvm_va_block_gpu_state_get(va_block, gpu->id)->chunks[0];
++
++            // Discarded pages would be zeroed in place
++            UVM_ASSERT(uvm_page_mask_full(uvm_va_block_resident_mask_get(va_block, gpu->id, NUMA_NO_NODE)));
++            UVM_ASSERT(uvm_page_mask_empty(&va_block->discarded_pages));
++
++            status = uvm_pmm_gpu_cow_get(&gpu->pmm, chunk);
++            if (status == NV_OK) {
++                *out_chunk = chunk;
++                status = uvm_tracker_add_tracker_safe(out_tracker, &va_block->tracker);
++            }
++        }
++
++        uvm_mutex_unlock(&va_block->lock);
++
++        // The chunk has been picked for eviction in the meantime. Let the
++        // eviction take the block lock and start over.
++        if (status == NV_ERR_BUSY_RETRY)
++            cond_resched();
++    } while (status == NV_ERR_BUSY_RETRY);
++
++    return status;
++}
++
++NV_STATUS uvm_va_block_cow_install(uvm_va_block_t *va_block,
++                                   uvm_va_block_context_t *va_block_context,
++                                   uvm_gpu_t *gpu,
++                                   uvm_gpu_chunk_t **chunk,
++                                   uvm_tracker_t *out_tracker)
++{
++    uvm_va_block_region_t region = uvm_va_block_region_from_block(va_block);
++    uvm_va_block_gpu_state_t *gpu_state;
++    NV_STATUS status;
++
++    UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
++    UVM_ASSERT(uvm_va_block_size(va_block) == UVM_VA_BLOCK_SIZE);
++    uvm_assert_rwsem_locked_read(&uvm_va_block_get_va_space(va_block)->lock);
++
++    uvm_mutex_lock(&va_block->lock);
++
++    gpu_state = uvm_va_block_gpu_state_get_alloc(va_block, gpu);
++    if (!gpu_state) {
++        status = NV_ERR_NO_MEMORY;
++        goto out;
++    }
++
++    if (gpu_state->chunks[0] || !uvm_processor_mask_empty(&va_block->resident)) {
++        status = NV_ERR_INVALID_STATE;
++        goto out;
++    }
++
++    gpu_state->chunks[0] = *chunk;
++    *chunk = NULL;
++
++    uvm_page_mask_zero(&va_block->discarded_pages);
++    uvm_page_mask_region_fill(&gpu_state->resident, region);
++    block_set_resident_processor(va_block, gpu->id);
++    uvm_processor_mask_set(&va_block->ever_fully_resident, gpu->id);
++
++    // Does nothing if the GPU has no GPU VA space registered
++    status = UVM_VA_BLOCK_RETRY_LOCKED(va_block,
++                                       NULL,
++                                       uvm_va_block_map(va_block,
++                                                        va_block_context,
++                                                        gpu->id,
++                                                        region,
++                                                        NULL,
++                                                        UVM_PROT_READ_ONLY,
++                                                        UvmEventMapRemoteCauseInvalid,
++                                                        &va_block->tracker));
++    if (status == NV_OK)
++        status = uvm_tracker_add_tracker_safe(out_tracker, &va_block->tracker);
++
++out:
++    uvm_mutex_unlock(&va_block->lock);
++
++    return status;
++}
++
++NvU64 uvm_va_block_cow_break_count(void)
++{
++    return atomic64_read(&g_uvm_cow_break_count);
++}
++
+ NV_STATUS uvm_test_va_block_inject_error(UVM_TEST_VA_BLOCK_INJECT_ERROR_PARAMS *params, struct file *filp)
+ {
+     uvm_va_space_t *va_space = uvm_va_space_get(filp);
+diff --git a/kernel-open/nvidia-uvm/uvm_va_block.h b/kernel-open/nvidia-uvm/uvm_va_block.h
+index 155aea8..52ecca9 100644
+--- a/kernel-open/nvidia-uvm/uvm_va_block.h
++++ b/kernel-open/nvidia-uvm/uvm_va_block.h
+@@ -684,6 +684,48 @@ static inline uvm_va_block_gpu_state_t *uvm_va_block_gpu_state_get(uvm_va_block_
+     return va_block->gpus[uvm_id_gpu_index(gpu_id)];
+ }
+ 
++// Return true if the VA block has a chunk on the given processor which it
++// shares copy-on-write. No one may write to that chunk: not through a mapping
++// and not with a UVM copy or memset.
++// Locking: The block lock must be held.
++static inline bool uvm_va_block_is_cow(uvm_va_block_t *va_block, uvm_processor_id_t id)
++{
++    uvm_va_block_gpu_state_t *gpu_state = UVM_ID_IS_GPU(id) ? uvm_va_block_gpu_state_get(va_block, id) : NULL;
++
++    // Only a 2M chunk can be shared, so it is the only one of its block
++    return gpu_state && gpu_state->chunks[0] && gpu_state->chunks[0]->cow_refs;
++}
++
++// Make the VA block resident on the GPU as a whole, remove all write
++// permissions, and take a reference to its chunk for sharing it copy-on-write.
++// The pending work on the chunk is added to out_tracker.
++//
++// *out_chunk is not modified if the block has no data. On error, the caller has
++// to drop the reference if *out_chunk has been set.
++//
++// Locking: the VA space lock must be held in read mode. The block must be 2M.
++NV_STATUS uvm_va_block_cow_share(uvm_va_block_t *va_block,
++                                 uvm_va_block_context_t *va_block_context,
++                                 uvm_gpu_t *gpu,
++                                 uvm_gpu_chunk_t **out_chunk,
++                                 uvm_tracker_t *out_tracker);
++
++// Populate an empty VA block with a chunk returned by uvm_va_block_cow_share(),
++// and map it read-only. The block takes over the reference to the chunk, *chunk
++// is set to NULL when that happens (even on error).
++//
++// Returns NV_ERR_INVALID_STATE if the block is not empty.
++//
++// Locking: the VA space lock must be held in read mode. The block must be 2M.
++NV_STATUS uvm_va_block_cow_install(uvm_va_block_t *va_block,
++                                   uvm_va_block_context_t *va_block_context,
++                                   uvm_gpu_t *gpu,
++                                   uvm_gpu_chunk_t **chunk,
++                                   uvm_tracker_t *out_tracker);
++
++// Number of VA blocks which got their own copy of a shared chunk
++NvU64 uvm_va_block_cow_break_count(void);
++
+ // Return the va_space pointer of the given block or NULL if the block is dead.
+ // Locking: This can be called while holding either the block lock or just the
+ // VA space lock in read mode, since it can only change when the VA space lock

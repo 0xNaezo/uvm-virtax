@@ -1,0 +1,12 @@
+  6713 blocks cloned in 21316 ms
+  32 blocks broken in 121 ms
+  neighbour: 5 rounds
+PASS n4_full (109.6 s)
+RMMOD_RC=0
+               NVRM: have the same version.
+[ 1025.144175] NVRM: API mismatch: the client 'hyperstack-agen' (pid 1292)
+               NVRM: has the version 570.195.03, but this kernel module has
+               NVRM: the version 610.57.04.  Please make sure that this
+               NVRM: kernel module and all NVIDIA driver components
+               NVRM: have the same version.
+END
