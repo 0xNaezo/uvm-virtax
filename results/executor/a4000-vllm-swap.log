@@ -1,0 +1,11 @@
+== native
+load 7.4 s
+tokens sha256 682e601ca6d89954 155 tok/s
+== shim
+READY
+load 12.2 s
+request 7, 0 MiB in 0 ranges: take 2.7ms, exit 80.8ms, start 169.8ms, restore 230.9µs
+request 165145, 4890 MiB in 1 ranges: take 111.0ms, exit 339.2ms, start 142.0ms, restore 1.6s
+tokens sha256 682e601ca6d89954 126 tok/s
+exit 0
+== server

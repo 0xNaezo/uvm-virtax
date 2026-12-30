@@ -1,0 +1,21 @@
+LOADED 91189031E12608702CCAB76
+test a_bad_guest_harms_only_its_connection ... executor: guest connection: a frame is too long
+ok
+test a_copy_has_the_same_bytes_and_goes_its_own_way ... ok
+test a_cut_anywhere_loses_and_repeats_nothing ... ok
+test a_pause_in_a_stream_of_requests_stops_between_two ... ok
+test an_executor_outlives_gpud ... executor: lost gpud: unexpected end of file
+ok
+test an_unread_old_connection_is_thrown_away ... ok
+test foreign_addresses_and_too_much_memory_are_refused ... ok
+test forks_share_device_memory_until_someone_writes ... ok
+test only_m_le_k_le_n_is_accepted ... executor: the guest sent 0 requests and has replies up to 0, this session executed 3
+ok
+test uvm::tests::the_calls_have_the_layout_of_the_headers ... ok
+test what_cannot_be_saved_or_restored_is_refused ... executor: Dump without Pause
+ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 90.12s
+RMMOD_RC=0
+dmesg after the run:
+LOADED 91189031E12608702CCAB76
+LAST_END

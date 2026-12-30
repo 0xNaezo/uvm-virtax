@@ -1,0 +1,12 @@
+[package]
+name = "uvm-virtax-executor"
+version = "0.1.0"
+edition = "2021"
+description = "Holds one guest CUDA session: executes, pauses, saves and restores it"
+license = "Apache-2.0"
+
+[dependencies]
+smolvm-cuda = { path = "../cuda-host" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

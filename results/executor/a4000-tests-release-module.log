@@ -1,0 +1,27 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/executor.rs (target/release/build/uvm-virtax-executor/579a83b3b2f5bc2f/out/executor-579a83b3b2f5bc2f)
+
+running 9 tests
+test a_bad_guest_harms_only_its_connection ... executor: guest connection: a frame is too long
+ok
+test a_copy_has_the_same_bytes_and_goes_its_own_way ... ok
+test a_cut_anywhere_loses_and_repeats_nothing ... ok
+test a_pause_in_a_stream_of_requests_stops_between_two ... ok
+test an_executor_outlives_gpud ... executor: lost gpud: unexpected end of file
+ok
+test an_unread_old_connection_is_thrown_away ... ok
+test foreign_addresses_and_too_much_memory_are_refused ... ok
+test only_m_le_k_le_n_is_accepted ... executor: the guest sent 0 requests and has replies up to 0, this session executed 3
+executor: this executor holds another session
+ok
+test what_cannot_be_saved_or_restored_is_refused ... executor: Dump without Pause
+executor: the session holds memory pools: not supported
+executor: the catalog is of another moment than the session
+executor: the catalog is truncated
+executor: the catalog is truncated
+executor: not a catalog
+executor: this executor already holds a session
+ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 77.60s
+

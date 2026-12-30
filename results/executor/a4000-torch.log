@@ -1,0 +1,13 @@
+== native
+torch 2.8.0+cu128 NVIDIA RTX A4000
+loss first 8.491084 last 4.658421
+loss sha256 5925fe29234e8165 weights sha256 dd25566236fb17d0
+step 61.5 ms
+== shim
+READY
+torch 2.8.0+cu128 NVIDIA RTX A4000
+loss first 8.491084 last 4.658421
+loss sha256 5925fe29234e8165 weights sha256 dd25566236fb17d0
+step 67.0 ms
+exit 0
+== server

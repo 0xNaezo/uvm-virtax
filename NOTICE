@@ -1,0 +1,11 @@
+UVM-Virtax
+Copyright 2026 UVM-Virtax contributors
+
+This product includes software from smolvm (https://github.com/smol-machines/smolvm),
+Copyright 2024-2025 smolvm contributors, licensed under the Apache License 2.0.
+UPSTREAM.md lists what was taken and what was changed.
+
+kernel/0001-uvm-cow.patch changes the open GPU kernel modules of NVIDIA
+(https://github.com/NVIDIA/open-gpu-kernel-modules), Copyright (c) 2021 NVIDIA
+CORPORATION & AFFILIATES, licensed under the MIT license. The patch is under the
+same license; its text is at the top of uvm_cow.c in the patch.

@@ -1,0 +1,10 @@
+== shim
+READY
+request 7453, 982 MiB in 1 ranges: take 66.6ms, exit 260.1ms, start 131.2ms, restore 1.3s
+request 39855, 982 MiB in 1 ranges: take 65.7ms, exit 258.6ms, start 132.5ms, restore 1.4s
+torch 2.8.0+cu128 NVIDIA RTX A4000
+loss first 8.491084 last 4.658421
+loss sha256 5925fe29234e8165 weights sha256 dd25566236fb17d0
+step 108.6 ms
+exit 0
+== server

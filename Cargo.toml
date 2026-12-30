@@ -1,0 +1,10 @@
+[workspace]
+# Listed by name: a `crates/*` glob fails on a directory without a manifest.
+members = [
+    "crates/cuda-host",
+    "crates/cuda-shim",
+    "crates/cudart-shim",
+    "crates/executor",
+    "crates/nvml-shim",
+]
+resolver = "2"
