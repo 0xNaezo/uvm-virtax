@@ -1,0 +1,39 @@
+6.14.0-37-generic
+610.57.04
+625DCD62A2DB1AC8DCCA0FF
+NVIDIA L40, 610.57.04, 49140 MiB
+Model name:                              AMD EPYC 7763 64-Core Processor
+== g02
+[1] arena 0x100000000000 steered=1 vram before 865 MiB after 865 MiB
+[1] cuMemAdvise preferred=GPU: 0
+[1] kernel write + DtoH ok
+[1] HtoD, DtoD, memset ok; vram now 993 MiB
+  mmap((nil), 0x1001fff000, prot 0, flags 0x22, fd -1, off 0)
+  mmap(0x100000000000, 0x1000000000, prot 3, flags 0x11, fd 13, off 0x100000000000)
+[0] arena 0x100000000000 steered=1 vram before 465 MiB after 465 MiB
+[0] cuMemAdvise preferred=GPU: 0
+[0] kernel write + DtoH ok
+[0] HtoD, DtoD, memset ok; vram now 925 MiB
+G0.2 PASS
+== g04
+UVM_INITIALIZE     ioctl 0 rmStatus 0
+UVM_REGISTER_GPU   ioctl 0 rmStatus 0
+UVM_MIGRATE to GPU  ioctl 0 rmStatus 0x26 (0x26 expected)
+CPU mismatches: 0
+G0.4 PASS
+== g06
+0 contexts: 0 MiB
+1 contexts: 435 MiB (+435)
+2 contexts: 866 MiB (+431)
+3 contexts: 1297 MiB (+431)
+4 contexts: 1729 MiB (+432)
+5 contexts: 2160 MiB (+431)
+6 contexts: 2591 MiB (+431)
+7 contexts: 3023 MiB (+432)
+8 contexts: 3454 MiB (+431)
+G0.6 per context: 431 MiB
+== g03
+round 0 SGEMM 8192: device 50701, arena 50682 GFLOP/s (-0.0%)
+round 0 SAXPY: device 764.0, arena 765.2 GB/s (+0.1%)
+round 1 SGEMM 8192: device 50216, arena 49772 GFLOP/s (-0.9%)
+round 1 SAXPY: device 763.7, arena 764.5 GB/s (+0.1%)

@@ -1,0 +1,18 @@
+== native
+load 10.3 s
+tokens sha256 0015555ecfd65a7b 178 tok/s
+== shim
+SHIM-SERVER-READY 127.0.0.1:7901 gpu
+load 10.1 s
+tokens sha256 0015555ecfd65a7b 158 tok/s
+exit 0
+== server
+[rpc-stats] count=350000 roundtrips=2587 wall=1798636761.719737
+[rpc-stats] count=352000 roundtrips=2593 wall=1798636761.752047
+[rpc-stats] count=354000 roundtrips=2599 wall=1798636761.781759
+[rpc-stats] count=356000 roundtrips=2607 wall=1798636761.819823
+torch                                    2.8.0
+transformers                             4.57.6
+vllm                                     0.11.0
+0
+0 MiB

@@ -1,0 +1,14 @@
+== shim
+SHIM-SERVER-READY 127.0.0.1:7901 gpu
+/home/ubuntu/tv/lib/python3.12/site-packages/torch/nn/functional.py:5695: UserWarning: Attempting to run cuBLAS, but there was no current CUDA context! Attempting to set the primary context... (Triggered internally at /pytorch/aten/src/ATen/cuda/CublasHandlePool.cpp:179.)
+  proj = linear(q, w, b)
+torch 2.8.0+cu128 NVIDIA L40
+loss first 8.491083 last 4.658437
+loss sha256 8c4441a98df6976d weights sha256 78ac352f087dc213
+step 22.9 ms
+exit 0
+== server
+[rpc-stats] count=72000 roundtrips=742 wall=1798636466.569568
+[rpc-stats] count=74000 roundtrips=750 wall=1798636466.599895
+[rpc-stats] count=76000 roundtrips=763 wall=1798636466.638744
+[rpc-stats] count=78000 roundtrips=771 wall=1798636466.669518
